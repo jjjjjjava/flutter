@@ -1,0 +1,91 @@
+name: Windows pen input
+on:
+  push:
+    branches: [codex/windows-pen-probe]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  probe:
+    runs-on: windows-2025
+    timeout-minutes: 15
+    env:
+      FLUTTER_SUPPRESS_ANALYTICS: 'true'
+      CI: 'true'
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Check Windows session and install Flutter
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory probe-results | Out-Null
+          $session = (Get-Process -Id $PID).SessionId
+          "Windows session $session, interactive $([Environment]::UserInteractive), image $env:ImageVersion" |
+            Tee-Object -FilePath probe-results/runner.txt
+          $sdk = Join-Path $env:RUNNER_TEMP flutter
+          git clone --quiet --depth 1 --branch 3.47.5 https://github.com/flutter/flutter.git $sdk
+          if ($LASTEXITCODE -ne 0) { throw 'Flutter checkout failed' }
+          if ((git -C $sdk rev-parse HEAD) -ne '6a19cca56475dbfba1478ee68d7bd0c2ef891da1') { throw 'Unexpected revision' }
+          "$sdk\bin" >> $env:GITHUB_PATH
+      - name: Build and test the probe
+        shell: pwsh
+        run: |
+          flutter --version | Tee-Object -FilePath probe-results/flutter.txt
+          if ($LASTEXITCODE -ne 0) { throw 'Flutter SDK startup failed' }
+          flutter test --reporter expanded
+          if ($LASTEXITCODE -ne 0) { throw 'Test failure' }
+          flutter build windows --release
+          if ($LASTEXITCODE -ne 0) { throw 'Windows build failed' }
+      - name: Inject two pen strokes into the Flutter view
+        shell: pwsh
+        env:
+          PEN_PROBE_AUTORUN: '1'
+        run: |
+          $exe = Resolve-Path build/windows/x64/runner/Release/pen_probe.exe
+          $app = Start-Process -FilePath $exe -WorkingDirectory $PWD -PassThru
+          if (!$app.WaitForExit(75000)) {
+            $app.Kill()
+            throw 'Probe timed out'
+          }
+          if ($app.ExitCode -ne 0) { throw "Probe exit code $($app.ExitCode)" }
+          if (!(Test-Path probe-results/stress-dart.csv)) { throw 'No stress capture' }
+      - name: Summarize the pen data
+        if: always()
+        shell: pwsh
+        run: |
+          '### Synthetic pen input on Windows' >> $env:GITHUB_STEP_SUMMARY
+          foreach ($file in 'runner','flutter','summary','status') {
+            if (Test-Path "probe-results/$file.txt") {
+              Get-Content "probe-results/$file.txt" | ForEach-Object {
+                Write-Host $_
+                "- $_" >> $env:GITHUB_STEP_SUMMARY
+              }
+            }
+          }
+          foreach ($name in 'normal','stress') {
+            if (!(Test-Path "probe-results/$name-win32.csv")) { continue }
+            $native = Import-Csv "probe-results/$name-win32.csv"
+            $dart = Import-Csv "probe-results/$name-dart.csv"
+            $history = @($native | Where-Object { [int]$_.newest_index -gt 0 })
+            $groups = @($history | Group-Object message | Sort-Object { [int]$_.Name })
+            $current = @($native | Where-Object { [int]$_.newest_index -eq 0 })
+            $pairs = @($dart | ForEach-Object { "$($_.x_px),$($_.y_px),$([double]$_.pressure)" })
+            $endpoints = @($current | ForEach-Object { "$($_.x_px),$($_.y_px),$([double]$_.pressure)" })
+            $matches = ($pairs -join ';') -ceq ($endpoints -join ';')
+            "- $name ordered coordinates and pressure match every current sample exactly: $matches." >> $env:GITHUB_STEP_SUMMARY
+            $max = ($native | ForEach-Object { [int]$_.count } | Measure-Object -Maximum).Maximum
+            "- $name had $($groups.Length) coalesced updates, maximum $max points per update." >> $env:GITHUB_STEP_SUMMARY
+            if ($groups.Length) {
+              $msg = $groups[0].Name
+              $example = @($native | Where-Object { $_.message -eq $msg } | ForEach-Object { "($($_.x_px),$($_.y_px))" })
+              "- First merged update $msg in $name (physical pixels) $($example -join ' -> ')" >> $env:GITHUB_STEP_SUMMARY
+            }
+            Get-Content "probe-results/$name-win32.csv", "probe-results/$name-dart.csv"
+          }
+      - uses: actions/upload-artifact@v6
+        if: always()
+        with:
+          name: windows-pen-input
+          path: probe-results/
+          retention-days: 7
